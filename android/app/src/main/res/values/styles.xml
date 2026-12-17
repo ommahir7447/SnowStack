@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.WinterLink" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">#F6FAFD</item>
+        <item name="android:statusBarColor">#F6FAFD</item>
+        <item name="android:navigationBarColor">#F6FAFD</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
