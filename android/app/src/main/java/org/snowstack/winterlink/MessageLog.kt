@@ -13,15 +13,22 @@ data class ChatMessage(
     val confirmed: Boolean = false
 )
 
-/** One in-memory conversation. Confirmed means our peer acknowledged an outgoing message. */
-class MessageLog(val me: String) {
-    init {
-        require(me == "A" || me == "B") { "Choose A or B" }
-    }
-
+/** One timeline. A confirmed message has a receipt from the other rider. */
+class MessageLog(val me: String, initial: List<ChatMessage> = emptyList()) {
     // Keep insertion order even if the two phones disagree on the current time.
     private val rows = linkedMapOf<String, ChatMessage>()
     private val pending = mutableMapOf<String, String>()
+
+    init {
+        require(me == "A" || me == "B") { "Choose A or B" }
+        for (msg in initial) {
+            msg.validateForStorage()
+            rows[msg.id] = rows[msg.id]?.mergeReceipt(msg) ?: msg
+        }
+        for (msg in rows.values) {
+            if (msg.author == me && !msg.confirmed) pending[msg.id] = msg.encode()
+        }
+    }
 
     val messages: List<ChatMessage>
         @Synchronized get() = Collections.unmodifiableList(ArrayList(rows.values))
@@ -30,10 +37,7 @@ class MessageLog(val me: String) {
     fun compose(text: String): String {
         validateText(text)
         val msg = ChatMessage(UUID.randomUUID().toString(), me, text, System.currentTimeMillis())
-        val wire = JSONObject()
-            .put("v", 1).put("tripId", TRIP).put("id", msg.id)
-            .put("author", me).put("text", text).put("createdAtMs", msg.createdAtMs)
-            .toString()
+        val wire = msg.encode()
         rows[msg.id] = msg
         pending[msg.id] = wire
         return wire
@@ -72,9 +76,7 @@ class MessageLog(val me: String) {
         val ms = (time as Number).toLong()
         require(ms in 1L..8640000000000000L) { "Invalid timestamp" }
         val incoming = ChatMessage(id, author, text, ms)
-        val previous = rows[id]
-        require(previous == null || previous == incoming) { "Conflicting message ID" }
-        if (previous == null) rows[id] = incoming
+        rows[id] = rows[id]?.mergeReceipt(incoming) ?: incoming
         // An identical retry may mean the first ACK was lost.
         return JSONObject().put("ack", id).toString()
     }
@@ -82,6 +84,25 @@ class MessageLog(val me: String) {
 
 private const val TRIP = "snow-01"
 private val uuidV4 = Regex("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+// A retry regenerates the same six fields. Confirmation belongs to local storage only.
+private fun ChatMessage.encode(): String = JSONObject()
+    .put("v", 1).put("tripId", TRIP).put("id", id)
+    .put("author", author).put("text", text).put("createdAtMs", createdAtMs)
+    .toString()
+
+internal fun ChatMessage.validateForStorage() {
+    require(uuidV4.matches(id)) { "Expected a lowercase UUID v4" }
+    require(author == "A" || author == "B") { "Unexpected sender" }
+    require(createdAtMs in 1L..8640000000000000L) { "Invalid timestamp" }
+    validateText(text)
+}
+
+/** Identity, content and timestamp are immutable. Delivery can only advance. */
+internal fun ChatMessage.mergeReceipt(other: ChatMessage): ChatMessage {
+    require(this == other.copy(confirmed = confirmed)) { "Conflicting message ID" }
+    return if (other.confirmed) other else this
+}
 
 private fun JSONObject.readId(key: String): String {
     val id = requireNotNull(opt(key) as? String) { "Missing ID" }

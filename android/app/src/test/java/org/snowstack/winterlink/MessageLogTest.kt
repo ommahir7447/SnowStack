@@ -145,4 +145,42 @@ class MessageLogTest {
         )) invalid { b.receive(bad) }
         assertTrue(b.messages.isEmpty())
     }
+
+    @Test fun restartPreservesPendingWireAndSkipsConfirmedOrIncomingRows() {
+        val pendingWire = a.compose("Still waiting 🧣")
+        val confirmedWire = a.compose("Received")
+        a.receive(requireNotNull(b.receive(confirmedWire)))
+        a.receive(b.compose("On my way"))
+        val (pending, confirmed, incoming) = a.messages
+        val reopened = MessageLog("A", a.messages)
+        assertEquals(a.messages, reopened.messages)
+        assertEquals(pendingWire, reopened.retry(pending.id))
+        invalid { reopened.retry(confirmed.id) }
+        invalid { reopened.retry(incoming.id) }
+        reopened.receive(requireNotNull(b.receive(reopened.retry(pending.id))))
+        assertTrue(reopened.messages.first().confirmed)
+        invalid { reopened.retry(pending.id) }
+    }
+
+    @Test fun restorationCollapsesOnlyIdenticalRowsAndNeverLosesReceipts() {
+        val ack = b.receive(sample)
+        val row = b.messages.single()
+        val delivered = row.copy(confirmed = true)
+        val initial = listOf(row, delivered, row)
+        val sender = MessageLog("A", initial)
+        assertEquals(listOf(delivered), sender.messages)
+        invalid { sender.retry(row.id) }
+        val receiver = MessageLog("B", initial)
+        assertEquals(ack, receiver.receive(sample))
+        assertEquals(listOf(delivered), receiver.messages)
+        invalid { MessageLog("A", listOf(row, delivered.copy(text = "Changed"))) }
+    }
+
+    @Test fun invalidHistoryIsRejectedBeforeAnyRetry() {
+        val row = ChatMessage(id, "A", "Here", 7)
+        for (bad in listOf(
+            row.copy(id = "wrong"), row.copy(author = "C"), row.copy(text = " "),
+            row.copy(createdAtMs = 0), row.copy(createdAtMs = 8640000000000001L)
+        )) invalid { MessageLog("B", listOf(bad)) }
+    }
 }

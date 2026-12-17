@@ -73,8 +73,8 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         if (!isChangingConfigurations && !vm.practicing && vm.state.phase != Phase.IDLE) {
-            vm.close()
-            vm.report("Nearby session ended when you left the app. Pair again to continue.")
+            vm.stopRadio()
+            vm.report("Nearby paused while the app was away. Reconnect to deliver queued messages.")
         }
     }
 }
@@ -100,8 +100,8 @@ private fun WinterLink(vm: TripViewModel) {
     val context = LocalContext.current
     val state = vm.state
     var host by rememberSaveable { mutableStateOf(false) }
-    var leaving by remember { mutableStateOf(false) }
-    val talking = vm.practicing || state.phase == Phase.CONNECTED
+    var clearing by remember { mutableStateOf(false) }
+    val talking = vm.inChat
     fun granted() = permissions().all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         if (granted()) vm.start(host)
@@ -112,7 +112,7 @@ private fun WinterLink(vm: TripViewModel) {
         if (granted()) vm.start(host) else ask.launch(permissions())
     }
     fun leave() {
-        if (talking && vm.messages.isNotEmpty()) leaving = true else vm.close()
+        vm.close()
     }
     BackHandler(enabled = talking || state.phase != Phase.IDLE) { leave() }
     Column(Modifier.widthIn(max = 560.dp).fillMaxSize()) {
@@ -122,18 +122,23 @@ private fun WinterLink(vm: TripViewModel) {
             Spacer(Modifier.width(10.dp))
             Text("WinterLink", fontWeight = FontWeight.Bold, fontSize = 22.sp, letterSpacing = (-0.7).sp)
             Spacer(Modifier.weight(1f))
-            if (talking) TextButton(onClick = { leave() }) { Text("Leave") }
+            if (talking) {
+                TextButton(onClick = { clearing = true }, enabled = !vm.saving) { Text("Clear") }
+                TextButton(onClick = { leave() }) { Text("Home") }
+            }
             else Tag("SNOWSTACK", Soft, Muted)
         }
         if (talking) {
-            Conversation(vm)
+            Conversation(vm) { begin(vm.me == "A") }
         } else {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 22.dp)) {
                 Spacer(Modifier.height(10.dp))
                 Image(painterResource(R.drawable.winter_pass), null,
                     Modifier.fillMaxWidth().aspectRatio(360f / 165).clip(RoundedCornerShape(24.dp)))
                 Spacer(Modifier.height(22.dp))
-                if (state.phase == Phase.IDLE) {
+                if (vm.loading) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                } else if (state.phase == Phase.IDLE) {
                     Text("Chat without internet", fontWeight = FontWeight.Bold, fontSize = 28.sp,
                         lineHeight = 34.sp, letterSpacing = (-0.8).sp)
                     Spacer(Modifier.height(8.dp))
@@ -154,26 +159,47 @@ private fun WinterLink(vm: TripViewModel) {
                     Surface(onClick = { vm.practice() }, shape = Corners, color = Mint, modifier = Modifier.fillMaxWidth()) {
                         Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("Try a practice chat", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Ink)
-                                Text("Simulate two riders on this phone.", fontSize = 14.sp, color = Muted)
+                                Text("Practice chat", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                                Text("Try a dropped connection on one phone.", fontSize = 14.sp, color = Muted)
                             }
                             Text("→", fontSize = 23.sp, color = Ocean)
                         }
                     }
                     Spacer(Modifier.height(18.dp))
-                    Text("Session only  ·  Messages clear when you leave. Keep both apps open during pairing and chat.",
+                    if (vm.savedRooms.isNotEmpty()) {
+                        Text("Saved chats", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(8.dp))
+                        vm.savedRooms.forEach { key ->
+                            val mine = key.substringAfter(':').substringBefore(':')
+                            val other = if (mine == "A") "B" else "A"
+                            Surface(onClick = { vm.openSaved(key) }, shape = Corners, color = Soft,
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+                                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text("Rider $other  ·  " + key.takeLast(8), fontWeight = FontWeight.SemiBold)
+                                        Text(if (mine == "A") "You hosted" else "You joined", fontSize = 13.sp, color = Muted)
+                                    }
+                                    Text("Open", color = Ocean, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                    Text("History stays on this phone. Open a saved chat to queue a message when a rider is out of range.",
                         style = MaterialTheme.typography.bodySmall, color = Muted)
                 } else {
                     Text(when(state.phase) {
                         Phase.HOSTING -> "Waiting for a rider"
                         Phase.SEARCHING -> if (state.peers.isEmpty()) "Looking for riders" else "Choose a rider"
                         Phase.VERIFYING -> "Check the pairing code"
+                        Phase.CONNECTED -> "Verifying the device…"
+                        Phase.RECONNECTING -> "Trying again…"
                         else -> "Connecting…"
                     }, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(10.dp))
                     Text(when(state.phase) {
                         Phase.HOSTING -> "You’re Rider A. On the other phone, tap Join and choose Rider A."
                         Phase.SEARCHING -> "You’re Rider B. Ask the other rider to tap Host."
+                        Phase.CONNECTED -> "Keep both apps open. Both phones need WinterLink 0.2 or newer."
                         else -> "Both riders need to confirm the same code."
                     }, color = Muted)
                     if (state.peers.isEmpty()) {
@@ -209,11 +235,14 @@ private fun WinterLink(vm: TripViewModel) {
             confirmButton = { Button(onClick = { vm.confirm(true) }) { Text("Codes match") } },
             dismissButton = { TextButton(onClick = { vm.confirm(false) }) { Text("Reject") } })
     }
-    if (leaving && talking) {
-        AlertDialog(onDismissRequest = { leaving = false }, title = { Text("Leave this chat?") },
-            text = { Text("This clears the current conversation on this phone.") },
-            confirmButton = { TextButton(onClick = { leaving = false; vm.close() }) { Text("Leave chat") } },
-            dismissButton = { TextButton(onClick = { leaving = false }) { Text("Stay") } })
+    if (clearing && talking) {
+        AlertDialog(onDismissRequest = { clearing = false }, title = { Text("Clear local history?") },
+            text = { Text(if (vm.practicing) "Delete all practice messages for both simulated riders, including queued ones?"
+                else "Delete this saved chat and its queued messages on this phone? The other rider keeps their own copy.") },
+            confirmButton = { TextButton(onClick = { clearing = false; vm.clearLocal() }) {
+                Text("Clear chat", color = MaterialTheme.colorScheme.error)
+            } },
+            dismissButton = { TextButton(onClick = { clearing = false }) { Text("Cancel") } })
     }
 }
 
@@ -232,35 +261,84 @@ private fun Feedback(vm: TripViewModel) {
 }
 
 @Composable
-private fun ColumnScope.Conversation(vm: TripViewModel) {
+private fun ColumnScope.Conversation(vm: TripViewModel, reconnect: () -> Unit) {
     val practicing = vm.practicing
     val list = rememberLazyListState()
     val rows = vm.messages
-    var draft by remember(vm.me) { mutableStateOf("") }
+    var draft by rememberSaveable(vm.roomKey) { mutableStateOf("") }
     val peer = if (vm.me == "A") "B" else "A"
     val clock = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
-    fun submit() { if (draft.isNotBlank() && vm.send(draft)) draft = "" }
+    fun submit() {
+        val current = draft
+        if (current.isNotBlank()) vm.send(current) { if (draft == current) draft = "" }
+    }
     LaunchedEffect(rows.size, vm.me) { if (rows.isNotEmpty()) list.scrollToItem(rows.lastIndex) }
-    Surface(color = if (practicing) Color(0xFFFFEBCF) else Mint,
+    val state = vm.state
+    val status = when {
+        practicing -> "Practice · Rider ${vm.me}"
+        vm.online -> "Connected · Rider $peer"
+        state.phase == Phase.IDLE -> "Offline · Rider $peer"
+        state.phase == Phase.RECONNECTING -> "Link interrupted"
+        state.phase == Phase.SEARCHING -> "Searching for Rider A"
+        state.phase == Phase.HOSTING -> "Waiting for Rider B"
+        else -> "Checking connection…"
+    }
+    val queue = if (vm.pendingCount == 0) "" else "  ·  ${vm.pendingCount} queued"
+    val detail = if (practicing) {
+        (if (vm.paused) "Simulation paused" else "One-phone simulation") + queue
+    } else {
+        "You’re ${vm.me}  ·  " + vm.roomKey.orEmpty().takeLast(8) + queue
+    }
+    Surface(color = if (practicing) Color(0xFFFFEBCF) else if (vm.online) Mint else Soft,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = Corners) {
-        Row(Modifier.padding(horizontal = 14.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(if (practicing) "Practice · Rider ${vm.me}" else "Connected · Rider $peer",
-                    fontWeight = FontWeight.Bold, color = Ink, fontSize = 16.sp)
-                Text(if (practicing) "Simulation on one phone" else "Nearby  ·  You’re Rider ${vm.me}",
-                    style = MaterialTheme.typography.bodySmall, color = Muted)
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(status, fontWeight = FontWeight.Bold, color = Ink, fontSize = 16.sp)
+                    Text(detail, style = MaterialTheme.typography.bodySmall, color = Muted)
+                }
+                if (practicing) {
+                    TextButton(onClick = { vm.swap() }, enabled = draft.isBlank() && !vm.saving) {
+                        Text("Switch to $peer")
+                    }
+                } else if (state.phase == Phase.IDLE) {
+                    TextButton(onClick = reconnect) { Text("Reconnect") }
+                } else {
+                    TextButton(onClick = { vm.stopRadio() }) { Text(if (vm.online) "Disconnect" else "Stop") }
+                }
             }
-            if (practicing) TextButton(onClick = { vm.swap() }, enabled = draft.isBlank()) {
-                Text("Switch to $peer", color = if (draft.isBlank()) Ocean else Muted)
+            if (practicing) {
+                OutlinedButton(onClick = { vm.toggleSignal() }, modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
+                    Text(if (vm.paused) "Reconnect" else "Pause delivery")
+                }
+            } else if (!vm.online) {
+                if (state.phase == Phase.SEARCHING && state.peers.isNotEmpty()) {
+                    LazyColumn(Modifier.heightIn(max = 104.dp)) {
+                        items(state.peers, key = { it.id }) { device ->
+                            TextButton(onClick = { vm.connect(device.id) }) {
+                                Text("Pair with ${device.name} • ${device.id.takeLast(4)}")
+                            }
+                        }
+                    }
+                } else {
+                    Text(when (state.phase) {
+                        Phase.IDLE -> "Messages wait here until you reconnect with this phone."
+                        Phase.HOSTING -> "Ask the other rider to join. Check both pairing codes."
+                        Phase.SEARCHING -> "Ask the other rider to host, then choose their device."
+                        else -> "Messages stay queued until both phones are verified."
+                    }, fontSize = 13.sp, color = Muted)
+                }
             }
         }
     }
     if (rows.isEmpty()) {
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(26.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(if (practicing) "Test a handoff" else "You’re connected", fontWeight = FontWeight.Bold, fontSize = 22.sp)
+                Text(if (practicing) "Test a handoff" else if (vm.online) "You’re connected" else "Leave a message", fontWeight = FontWeight.Bold, fontSize = 22.sp)
                 Spacer(Modifier.height(6.dp))
-                Text(if (practicing) "Send a message, then switch riders to reply." else "Messages stay on these two phones.",
+                Text(if (practicing) "Pause delivery, send a message and reconnect. Switch riders to see what arrived."
+                    else "Your history stays on this phone.",
                     color = Muted, fontSize = 15.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                 Spacer(Modifier.height(14.dp))
                 OutlinedButton(onClick = { draft = "Fog delay. Meet inside Gate 2." }) {
@@ -282,13 +360,13 @@ private fun ColumnScope.Conversation(vm: TripViewModel) {
                     }
                     val info = when {
                         !mine -> "Rider $peer"
-                        !msg.confirmed -> "Awaiting receipt"
+                        !msg.confirmed -> if (vm.online) "Awaiting receipt" else "Queued"
                         practicing -> "Simulated receipt"
                         else -> "Received by $peer"
                     }
                     Text(clock.format(Date(msg.createdAtMs)) + "  ·  " + info,
                         Modifier.padding(top = 3.dp), color = Muted, fontSize = 12.sp)
-                    if (mine && !msg.confirmed) {
+                    if (mine && !msg.confirmed && vm.online) {
                         TextButton(onClick = { vm.resend(msg.id) }) { Text("Retry") }
                     }
                 }
@@ -303,8 +381,8 @@ private fun ColumnScope.Conversation(vm: TripViewModel) {
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
             keyboardActions = KeyboardActions(onSend = { submit() }))
         Spacer(Modifier.width(8.dp))
-        Button(onClick = { submit() }, enabled = draft.isNotBlank(), modifier = Modifier.height(54.dp), shape = Corners) {
-            Text("Send")
+        Button(onClick = { submit() }, enabled = draft.isNotBlank() && !vm.saving, modifier = Modifier.height(54.dp), shape = Corners) {
+            Text(if (vm.online) "Send" else "Queue")
         }
     }
 }
